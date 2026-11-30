@@ -7,14 +7,16 @@ use gpui_kit::component::{
     theme::Theme,
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::section;
 
-/// The real-content preview shown while hovering a tab, one demo tab at a
-/// time. Each mini view is the tab's "actual file", so the strip previews
-/// content rather than just its label — the icon-and-label card stays as
-/// the component's own fallback for callers that hand in nothing.
+/// The real-content view for one demo tab: the hover card shows it while
+/// resting on a tab and the "Selected Tab Content" panel mounts it for the
+/// active tab, so the two stay the same family by construction. The
+/// icon-and-label card stays as the component's own fallback for callers
+/// that hand in nothing.
 fn preview_for(id: &str, theme: &Theme) -> AnyElement {
     let heading = |text: &'static str| div().text_sm().font_semibold().child(text);
 
@@ -221,6 +223,7 @@ impl Render for BrowserTabsStory {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let event_label = self.event_label();
         let toggles = self.toggles(cx);
+        let selected = self.tabs.read(cx).selected();
 
         v_flex()
             .w_full()
@@ -246,6 +249,36 @@ impl Render for BrowserTabsStory {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(event_label),
+                    ),
+            )
+            .child(
+                section("Selected Tab Content")
+                    .description(
+                        "The panel follows the active tab and holds the same content family the hover preview card shows.",
+                    )
+                    .w(px(560.))
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h(px(180.))
+                            .p_4()
+                            .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .when(selected.is_none(), |panel| {
+                                panel.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(
+                                            "No tab is open — use the + button to create one.",
+                                        ),
+                                )
+                            })
+                            .when_some(selected, |panel, id| {
+                                panel.child(preview_for(&id, cx.theme()))
+                            }),
                     ),
             )
             .child(
