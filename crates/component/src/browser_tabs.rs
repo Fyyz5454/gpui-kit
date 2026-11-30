@@ -34,12 +34,12 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Context, Empty, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, px,
+    AnyElement, App, AppContext as _, Context, Empty, Entity, EventEmitter, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::{ActiveTheme, Icon, IconName, h_flex};
+use crate::{ActiveTheme, Icon, IconName, h_flex, hover_card::HoverCard};
 
 /// Horizontal inset between the strip edge and the first tab. Reference:
 /// `STRIP_PAD_X` / `STRIP_PAD_Y` (browser_tabs.rs:108-109).
@@ -235,6 +235,22 @@ impl BrowserTabsState {
         true
     }
 
+    /// Move the tab at `from` so it lands at index `to`, counted after the
+    /// move removes it, so moving the first tab to the end is
+    /// `reorder(0, len - 1)` and a `to` beyond the end clamps. The active
+    /// tab keeps following its id, so reordering never changes the
+    /// selection and never emits an event; the strip calls this when the
+    /// user drops a dragged tab. Returns `true` if the list changed.
+    pub fn reorder(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.tabs.len() {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        let to = to.min(self.tabs.len());
+        self.tabs.insert(to, tab);
+        true
+    }
+
     /// The active tab's id, if any.
     pub fn selected(&self) -> Option<SharedString> {
         self.selected.clone()
@@ -282,6 +298,43 @@ impl Render for BrowserTabsState {
     }
 }
 
+/// The drag payload handed to GPUI while a tab is dragged. The tab's id
+/// travels with the drag, so a drop resolves against the state's list
+/// rather than against a stale position.
+struct BrowserTabDrag {
+    id: SharedString,
+}
+
+/// The ghost that follows the cursor while a tab is dragged. It is part of
+/// [`BrowserTabs::drag_reorder`] — it has no flag of its own.
+struct BrowserTabDragPreview {
+    label: SharedString,
+    icon: Option<Icon>,
+}
+
+impl Render for BrowserTabDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .cursor_grab()
+            .items_center()
+            .gap(CONTENT_GAP)
+            .px(TAB_PAD_X)
+            .py(TAB_PAD_Y)
+            .max_w(DEFAULT_MAX_TAB_WIDTH)
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.tokens.tab_active)
+            .text_color(theme.foreground)
+            .opacity(0.75)
+            .when_some(self.icon.clone(), |this, icon| {
+                this.child(icon.size(px(12.)))
+            })
+            .child(div().min_w_0().truncate().child(self.label.clone()))
+    }
+}
+
 /// A horizontal strip of browser-style closable tabs, backed by an owned
 /// [`BrowserTabsState`].
 ///
@@ -299,6 +352,9 @@ pub struct BrowserTabs {
     show_new_button: bool,
     min_tab_width: Pixels,
     max_tab_width: Pixels,
+    drag_reorder: bool,
+    tab_preview: bool,
+    preview_content: Option<Arc<dyn Fn(&BrowserTab) -> AnyElement + 'static>>,
 }
 
 impl BrowserTabs {
@@ -313,12 +369,44 @@ impl BrowserTabs {
             show_new_button: true,
             min_tab_width: DEFAULT_MIN_TAB_WIDTH,
             max_tab_width: DEFAULT_MAX_TAB_WIDTH,
+            drag_reorder: false,
+            tab_preview: false,
+            preview_content: None,
         }
     }
 
     /// Whether to show the trailing "+" button. Default: `true`.
     pub fn show_new_button(mut self, show: bool) -> Self {
         self.show_new_button = show;
+        self
+    }
+
+    /// Let the user reorder the tabs by dragging one onto another, the way
+    /// browser tabs rearrange: hold a tab, its ghost follows the cursor,
+    /// the drop target highlights, and releasing moves the dragged tab
+    /// there. The ghost and the highlight are part of the flag and cannot
+    /// be turned off separately. Reordering runs through
+    /// [`BrowserTabsState::reorder`] and emits no event. Default: `false`.
+    pub fn drag_reorder(mut self, drag_reorder: bool) -> Self {
+        self.drag_reorder = drag_reorder;
+        self
+    }
+
+    /// Show a preview card while the pointer rests on a tab. Without caller
+    /// content the card shows the tab's icon, label and unsaved-changes
+    /// dot; hand [`Self::preview_content`] to replace it. Default: `false`.
+    pub fn tab_preview(mut self, tab_preview: bool) -> Self {
+        self.tab_preview = tab_preview;
+        self
+    }
+
+    /// Replace the default preview card with caller-built content, one tab
+    /// at a time. Needs [`Self::tab_preview`].
+    pub fn preview_content(
+        mut self,
+        content: impl Fn(&BrowserTab) -> AnyElement + 'static,
+    ) -> Self {
+        self.preview_content = Some(Arc::new(content));
         self
     }
 
@@ -357,12 +445,16 @@ impl BrowserTabs {
     /// when active, its panel-coloured fill merges with the surface below
     /// and covers the strip's bottom rule (reference `paint_cell`,
     /// tab_paint.rs:156-195, and `paint_strip_border`, tab_paint.rs:321-353).
+    /// With `can_drag`, the cell also starts and receives tab reordering
+    /// drags — the dock's drag pattern (tab_panel.rs:423-464).
     fn render_cell(
         &self,
         tab: &BrowserTab,
+        ix: usize,
         is_active: bool,
         colors: &StripColors,
-    ) -> impl IntoElement {
+        can_drag: bool,
+    ) -> AnyElement {
         let state = self.state.clone();
         let id = tab.id.clone();
 
@@ -414,6 +506,35 @@ impl BrowserTabs {
             .role(Role::Button)
             .aria_label(tab.label.clone())
             .aria_selected(is_active)
+            // Drop semantics follow BrowserTabsState::reorder: the dragged
+            // tab lands at the target cell's index, counted after removal,
+            // so dragging a tab onto itself is a no-op by the same rule.
+            .when(can_drag, |cell| {
+                let drop_state = self.state.clone();
+                cell.on_drag(BrowserTabDrag { id: tab.id.clone() }, {
+                    let label = tab.label.clone();
+                    let icon = tab.icon.clone();
+                    move |_, _, _, cx| {
+                        cx.new(|_| BrowserTabDragPreview {
+                            label: label.clone(),
+                            icon: icon.clone(),
+                        })
+                    }
+                })
+                .drag_over::<BrowserTabDrag>(|this, _, _, cx| {
+                    this.bg(cx.theme().tokens.drop_target)
+                })
+                .on_drop::<BrowserTabDrag>(move |drag, _, cx| {
+                    drop_state.update(cx, |state, cx| {
+                        let from = state.tabs.iter().position(|tab| tab.id == drag.id);
+                        if let Some(from) = from {
+                            if from != ix && state.reorder(from, ix) {
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+            })
             .when_some(tab.icon.clone(), |cell, icon| {
                 cell.child(
                     div()
@@ -446,6 +567,62 @@ impl BrowserTabs {
                     .child(tab.label.clone()),
             )
             .child(self.render_cell_trailing(tab, is_active, colors))
+            .into_any_element()
+    }
+
+    /// The preview card's id for a tab.
+    fn preview_id(&self, tab: &BrowserTab) -> gpui::ElementId {
+        gpui::ElementId::NamedChild(
+            Arc::new(self.id.clone()),
+            format!("preview-{}", tab.id).into(),
+        )
+    }
+
+    /// The default preview card: the tab's icon, its label and the
+    /// unsaved-changes dot when set. It draws no text of its own, so it
+    /// stays outside the locales.
+    fn default_preview(
+        icon: Option<Icon>,
+        label: &SharedString,
+        dirty: bool,
+        accent: gpui::Hsla,
+    ) -> AnyElement {
+        h_flex()
+            .items_center()
+            .gap_2()
+            .max_w(px(280.))
+            .text_sm()
+            .when_some(icon, |card, icon| card.child(icon.size(px(14.))))
+            .child(div().min_w_0().truncate().child(label.clone()))
+            .when(dirty, |card| {
+                card.child(
+                    div()
+                        .size(DIRTY_SIZE)
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(accent),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Wrap the tab cell in a hover preview card, replacing it with caller
+    /// content when the caller handed some in.
+    fn wrap_preview(&self, tab: &BrowserTab, cell: AnyElement, colors: &StripColors) -> AnyElement {
+        let content = self.preview_content.clone();
+        let icon = tab.icon.clone();
+        let label = tab.label.clone();
+        let dirty = tab.dirty;
+        let accent = colors.accent;
+        let tab = tab.clone();
+
+        HoverCard::new(self.preview_id(&tab))
+            .trigger(cell)
+            .content(move |_, _, _| match content.as_ref() {
+                Some(build) => build(&tab),
+                None => Self::default_preview(icon.clone(), &label, dirty, accent),
+            })
+            .into_any_element()
     }
 
     /// The right-aligned tail of a cell: the dirty dot and the close slot.
@@ -611,10 +788,16 @@ impl RenderOnce for BrowserTabs {
             radius_full: theme.radius_full(),
         };
         let state = self.state.read(cx);
+        let can_drag = self.drag_reorder && state.tabs.len() > 1;
 
-        let cells = state.tabs.iter().map(|tab| {
+        let cells = state.tabs.iter().enumerate().map(|(ix, tab)| {
             let is_active = state.selected.as_deref() == Some(tab.id.as_ref());
-            self.render_cell(tab, is_active, &colors)
+            let cell = self.render_cell(tab, ix, is_active, &colors, can_drag);
+            if self.tab_preview {
+                self.wrap_preview(tab, cell, &colors)
+            } else {
+                cell
+            }
         });
 
         // The strip's 1 px bottom rule is painted beneath the cells; the
@@ -759,6 +942,74 @@ mod tests {
         assert_eq!(clamped.max_tab_width, px(60.));
         let raised = BrowserTabs::new("tabs", &state).max_tab_width(px(10.));
         assert_eq!(raised.max_tab_width, px(120.));
+
+        // The drag and preview toggles default off and read back (K-1).
+        let plain = BrowserTabs::new("tabs", &state);
+        assert!(!plain.drag_reorder);
+        assert!(!plain.tab_preview);
+        assert!(plain.preview_content.is_none());
+        let toggled = BrowserTabs::new("tabs", &state)
+            .drag_reorder(true)
+            .tab_preview(true);
+        assert!(toggled.drag_reorder);
+        assert!(toggled.tab_preview);
+    }
+
+    #[gpui::test]
+    fn test_browser_tabs_reorder(cx: &mut TestAppContext) {
+        let (state, harness) = open(cx, |state| {
+            state
+                .with_tab(BrowserTab::new("a", "A"))
+                .with_tab(BrowserTab::new("b", "B"))
+                .with_tab(BrowserTab::new("c", "C"))
+                .with_tab(BrowserTab::new("d", "D"))
+        });
+
+        let ids = |state: &BrowserTabsState| -> Vec<String> {
+            state
+                .tabs()
+                .iter()
+                .map(|tab| tab.id().to_string())
+                .collect()
+        };
+
+        // Selection follows the id, so a reorder must not move it.
+        state.update(cx, |state, cx| state.activate(&SharedString::from("c"), cx));
+        assert_eq!(
+            collected(cx, &harness),
+            vec![BrowserTabsEvent::Activated("c".into())]
+        );
+
+        // The first tab to the end: `to` counts after the removal.
+        state.update(cx, |state, _| {
+            assert!(state.reorder(0, 3));
+            assert_eq!(ids(state), ["b", "c", "d", "a"]);
+        });
+        assert_eq!(
+            collected(cx, &harness),
+            Vec::<BrowserTabsEvent>::new(),
+            "reorder never emits",
+        );
+        state.update(cx, |state, _| {
+            assert_eq!(state.selected().as_deref(), Some("c"))
+        });
+
+        // The last tab to the front, a `to` beyond the end clamps, and an
+        // out-of-range source reorders nothing.
+        state.update(cx, |state, _| {
+            assert!(state.reorder(3, 0));
+            assert_eq!(ids(state), ["a", "b", "c", "d"]);
+            assert!(state.reorder(0, 99));
+            assert_eq!(ids(state), ["b", "c", "d", "a"]);
+            assert!(!state.reorder(9, 0));
+        });
+
+        // Dropping a tab onto itself leaves the order alone.
+        state.update(cx, |state, _| {
+            assert!(state.reorder(1, 1));
+            assert_eq!(ids(state), ["b", "c", "d", "a"]);
+        });
+        assert_eq!(collected(cx, &harness), Vec::<BrowserTabsEvent>::new());
     }
 
     #[gpui::test]
