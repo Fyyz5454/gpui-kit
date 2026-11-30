@@ -1,13 +1,113 @@
 use gpui_kit::component::{
-    ActiveTheme as _,
+    ActiveTheme as _, StyledExt as _,
     browser_tabs::{BrowserTab, BrowserTabs, BrowserTabsEvent, BrowserTabsState},
+    button::{Button, ButtonVariants as _},
     h_flex,
     switch::Switch,
+    theme::Theme,
     v_flex,
 };
 use gpui_kit::*;
 
 use crate::section;
+
+/// The real-content preview shown while hovering a tab, one demo tab at a
+/// time. Each mini view is the tab's "actual file", so the strip previews
+/// content rather than just its label — the icon-and-label card stays as
+/// the component's own fallback for callers that hand in nothing.
+fn preview_for(id: &str, theme: &Theme) -> AnyElement {
+    let heading = |text: &'static str| div().text_sm().font_semibold().child(text);
+
+    match id {
+        "readme" => {
+            v_flex()
+                .gap_2()
+                .w(px(220.))
+                .child(heading("README.md"))
+                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                    "A browser-style closable tab strip with a dirty dot and a new-tab button.",
+                ))
+                .child(
+                    div().text_xs().child(
+                        "Hold a tab to drag it onto another; rest on one to read this card.",
+                    ),
+                )
+                .into_any_element()
+        }
+        "theme" => v_flex()
+            .gap_2()
+            .w(px(190.))
+            .child(heading("theme.rs"))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .size_6()
+                            .rounded(theme.radius)
+                            .bg(theme.primary)
+                            .border_1()
+                            .border_color(theme.border),
+                    )
+                    .child(
+                        div()
+                            .size_6()
+                            .rounded(theme.radius)
+                            .bg(theme.accent)
+                            .border_1()
+                            .border_color(theme.border),
+                    )
+                    .child(
+                        div()
+                            .size_6()
+                            .rounded(theme.radius)
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border),
+                    )
+                    .child(
+                        div()
+                            .size_6()
+                            .rounded(theme.radius)
+                            .bg(theme.border)
+                            .border_1()
+                            .border_color(theme.border),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Colors resolve from the active theme tokens."),
+            )
+            .into_any_element(),
+        "button" => v_flex()
+            .gap_2()
+            .w(px(190.))
+            .child(heading("widgets/button.rs"))
+            .child(Button::new("preview-button-primary").label("Primary"))
+            .child(
+                Button::new("preview-button-secondary")
+                    .secondary()
+                    .label("Secondary"),
+            )
+            .child(Button::new("preview-button-ghost").ghost().label("Ghost"))
+            .into_any_element(),
+        // Untitled-N and anything unknown: the strip may add tabs at
+        // runtime, so the mapping must tolerate new ids.
+        _ => v_flex()
+            .gap_1()
+            .w(px(160.))
+            .child(heading("Untitled"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("A brand new tab."),
+            )
+            .into_any_element(),
+    }
+}
 
 /// Interactive example of the [`BrowserTabs`] strip. The story owns the
 /// state entity, subscribes to its events and answers `NewRequested` by
@@ -137,7 +237,8 @@ impl Render for BrowserTabsStory {
                     .child(
                         BrowserTabs::new("browser-tabs", &self.tabs)
                             .drag_reorder(self.drag_reorder)
-                            .tab_preview(self.tab_preview),
+                            .tab_preview(self.tab_preview)
+                            .preview_content(|tab, theme| preview_for(tab.id(), theme)),
                     )
                     .child(
                         div()
@@ -159,7 +260,8 @@ impl Render for BrowserTabsStory {
                             .show_new_button(false)
                             .max_tab_width(px(160.))
                             .drag_reorder(self.drag_reorder)
-                            .tab_preview(self.tab_preview),
+                            .tab_preview(self.tab_preview)
+                            .preview_content(|tab, theme| preview_for(tab.id(), theme)),
                     ),
             )
     }

@@ -29,6 +29,33 @@
 //! the active theme's semantic tokens, the same mechanism the reference
 //! applies with its own palette. Fixed pixels keep the reference geometry
 //! (an audited exception, see design-guides, "Zoom, base font, and `rem`").
+//!
+//! With [`BrowserTabs::tab_preview`] the strip shows a preview card while
+//! the pointer rests on a tab, the way a browser previews a tab or a video
+//! player floats a picture-in-picture. The default card shows the tab's
+//! icon and label; [`BrowserTabs::preview_content`] replaces it with real
+//! content of your own:
+//!
+//! ```text
+//! BrowserTabs::new("tabs", &state)
+//!     .tab_preview(true)
+//!     .preview_content(|tab, theme| {
+//!         v_flex()
+//!             .w(px(220.))
+//!             .child(div().text_sm().child(tab.label().clone()))
+//!             .child(
+//!                 div()
+//!                     .text_xs()
+//!                     .text_color(theme.muted_foreground)
+//!                     .child("…"),
+//!             )
+//!             .into_any_element()
+//!     });
+//! ```
+//!
+//! The card sizes to the content the callback returns, and content that
+//! overflows clips — it never scrolls. The tab cell keeps its button role
+//! and label, so screen readers are unaffected.
 
 use std::sync::Arc;
 
@@ -39,7 +66,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::{ActiveTheme, Icon, IconName, h_flex, hover_card::HoverCard};
+use crate::{ActiveTheme, Icon, IconName, h_flex, hover_card::HoverCard, theme::Theme};
 
 /// Horizontal inset between the strip edge and the first tab. Reference:
 /// `STRIP_PAD_X` / `STRIP_PAD_Y` (browser_tabs.rs:108-109).
@@ -354,7 +381,7 @@ pub struct BrowserTabs {
     max_tab_width: Pixels,
     drag_reorder: bool,
     tab_preview: bool,
-    preview_content: Option<Arc<dyn Fn(&BrowserTab) -> AnyElement + 'static>>,
+    preview_content: Option<Arc<dyn Fn(&BrowserTab, &Theme) -> AnyElement + 'static>>,
 }
 
 impl BrowserTabs {
@@ -400,11 +427,13 @@ impl BrowserTabs {
         self
     }
 
-    /// Replace the default preview card with caller-built content, one tab
-    /// at a time. Needs [`Self::tab_preview`].
+    /// Replace the default preview card with caller-built content, called
+    /// with the hovered tab and the active theme. Size the card yourself
+    /// (e.g. `w(px(220.))`); content that overflows clips, it never
+    /// scrolls. Needs [`Self::tab_preview`]. Default: `false`.
     pub fn preview_content(
         mut self,
-        content: impl Fn(&BrowserTab) -> AnyElement + 'static,
+        content: impl Fn(&BrowserTab, &Theme) -> AnyElement + 'static,
     ) -> Self {
         self.preview_content = Some(Arc::new(content));
         self
@@ -607,19 +636,27 @@ impl BrowserTabs {
     }
 
     /// Wrap the tab cell in a hover preview card, replacing it with caller
-    /// content when the caller handed some in.
-    fn wrap_preview(&self, tab: &BrowserTab, cell: AnyElement, colors: &StripColors) -> AnyElement {
+    /// content when the caller handed some in. The theme travels in so the
+    /// card can resolve colours at draw time, where no `App` is borrowed.
+    fn wrap_preview(
+        &self,
+        tab: &BrowserTab,
+        cell: AnyElement,
+        colors: &StripColors,
+        theme: &std::sync::Arc<Theme>,
+    ) -> AnyElement {
         let content = self.preview_content.clone();
         let icon = tab.icon.clone();
         let label = tab.label.clone();
         let dirty = tab.dirty;
         let accent = colors.accent;
         let tab = tab.clone();
+        let theme = theme.clone();
 
         HoverCard::new(self.preview_id(&tab))
             .trigger(cell)
             .content(move |_, _, _| match content.as_ref() {
-                Some(build) => build(&tab),
+                Some(build) => build(&tab, theme.as_ref()),
                 None => Self::default_preview(icon.clone(), &label, dirty, accent),
             })
             .into_any_element()
@@ -789,12 +826,13 @@ impl RenderOnce for BrowserTabs {
         };
         let state = self.state.read(cx);
         let can_drag = self.drag_reorder && state.tabs.len() > 1;
+        let theme = std::sync::Arc::new(cx.theme().clone());
 
         let cells = state.tabs.iter().enumerate().map(|(ix, tab)| {
             let is_active = state.selected.as_deref() == Some(tab.id.as_ref());
             let cell = self.render_cell(tab, ix, is_active, &colors, can_drag);
             if self.tab_preview {
-                self.wrap_preview(tab, cell, &colors)
+                self.wrap_preview(tab, cell, &colors, &theme)
             } else {
                 cell
             }
