@@ -1,6 +1,8 @@
 use gpui_kit::component::{
     ActiveTheme as _,
     browser_tabs::{BrowserTab, BrowserTabs, BrowserTabsEvent, BrowserTabsState},
+    h_flex,
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::*;
@@ -15,6 +17,8 @@ pub struct BrowserTabsStory {
     tabs: Entity<BrowserTabsState>,
     untitled: usize,
     last_event: Option<SharedString>,
+    drag_reorder: bool,
+    tab_preview: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -71,6 +75,8 @@ impl BrowserTabsStory {
             tabs,
             untitled: 0,
             last_event: None,
+            drag_reorder: false,
+            tab_preview: false,
             _subscriptions,
         }
     }
@@ -80,16 +86,47 @@ impl BrowserTabsStory {
             .clone()
             .unwrap_or_else(|| "No event yet — click a tab, × or +.".into())
     }
+
+    /// The live test row: a switch per strip capability, so the flags can be
+    /// turned on and off without leaving the story.
+    fn toggles(&self, cx: &Context<Self>) -> impl IntoElement {
+        let drag_reorder = self.drag_reorder;
+        let tab_preview = self.tab_preview;
+
+        h_flex()
+            .items_center()
+            .gap_4()
+            .child(
+                Switch::new("drag-reorder-toggle")
+                    .checked(drag_reorder)
+                    .label("Drag reorder")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.drag_reorder = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Switch::new("tab-preview-toggle")
+                    .checked(tab_preview)
+                    .label("Tab preview")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.tab_preview = *checked;
+                        cx.notify();
+                    })),
+            )
+    }
 }
 
 impl Render for BrowserTabsStory {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let event_label = self.event_label();
+        let toggles = self.toggles(cx);
 
         v_flex()
             .w_full()
             .items_center()
             .gap_6()
+            .child(toggles)
             .child(
                 section("Default")
                     .description(
@@ -97,7 +134,11 @@ impl Render for BrowserTabsStory {
                     )
                     .w(px(560.))
                     .items_center()
-                    .child(BrowserTabs::new("browser-tabs", &self.tabs))
+                    .child(
+                        BrowserTabs::new("browser-tabs", &self.tabs)
+                            .drag_reorder(self.drag_reorder)
+                            .tab_preview(self.tab_preview),
+                    )
                     .child(
                         div()
                             .mt_2()
@@ -116,7 +157,9 @@ impl Render for BrowserTabsStory {
                     .child(
                         BrowserTabs::new("browser-tabs-narrow", &self.tabs)
                             .show_new_button(false)
-                            .max_tab_width(px(160.)),
+                            .max_tab_width(px(160.))
+                            .drag_reorder(self.drag_reorder)
+                            .tab_preview(self.tab_preview),
                     ),
             )
     }
